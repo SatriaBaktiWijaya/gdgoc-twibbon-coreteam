@@ -244,10 +244,10 @@ export const CORE_TEAM_MEMBERS: CoreTeamMember[] = [
   },
   {
     id: 18,
-    division: "Creative",
+    division: "Education",
     name: "Casandra Muhammad Niko",
     role: "UI/UX Design Specialist",
-    templateKey: "creative",
+    templateKey: "education",
   },
   {
     id: 19,

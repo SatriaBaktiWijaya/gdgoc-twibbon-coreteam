@@ -30,22 +30,88 @@ interface TwibbonCanvasProps {
   exportPngRef?: React.MutableRefObject<TwibbonExportFn | null>;
 }
 
+const PREVIEW_MAX_WIDTH = 900;
+
+/**
+ * Progressive multi-step downscale (<= 2x per pass) so high-res 2160x2880 frames
+ * with fine typography and halftone textures look crisp in a ~400px preview box
+ * without browser 1-pass downscale aliasing/shimmer.
+ * Export ALWAYS uses the untouched native 2160x2880 frame image.
+ */
+function buildCrispPreviewBlob(
+  img: HTMLImageElement,
+  targetMaxWidth: number
+): Promise<Blob | null> {
+  const srcW = img.naturalWidth;
+  const srcH = img.naturalHeight;
+  if (!srcW || !srcH || srcW <= targetMaxWidth) {
+    return Promise.resolve(null);
+  }
+
+  let currSource: CanvasImageSource = img;
+  let currW = srcW;
+  let currH = srcH;
+
+  // Step down by at most 2x per pass until close to target width
+  while (currW / 2 > targetMaxWidth) {
+    const nextW = Math.round(currW / 2);
+    const nextH = Math.round(currH / 2);
+    const stepCanvas = document.createElement("canvas");
+    stepCanvas.width = nextW;
+    stepCanvas.height = nextH;
+    const stepCtx = stepCanvas.getContext("2d");
+    if (!stepCtx) return Promise.resolve(null);
+    stepCtx.imageSmoothingEnabled = true;
+    stepCtx.imageSmoothingQuality = "high";
+    stepCtx.drawImage(currSource, 0, 0, nextW, nextH);
+    currSource = stepCanvas;
+    currW = nextW;
+    currH = nextH;
+  }
+
+  const finalW = targetMaxWidth;
+  const finalH = Math.round((srcH * targetMaxWidth) / srcW);
+  const finalCanvas = document.createElement("canvas");
+  finalCanvas.width = finalW;
+  finalCanvas.height = finalH;
+  const finalCtx = finalCanvas.getContext("2d");
+  if (!finalCtx) return Promise.resolve(null);
+
+  finalCtx.imageSmoothingEnabled = true;
+  finalCtx.imageSmoothingQuality = "high";
+  finalCtx.drawImage(currSource, 0, 0, finalW, finalH);
+
+  return new Promise<Blob | null>((resolve) => {
+    finalCanvas.toBlob((blob) => resolve(blob), "image/png");
+  });
+}
+
 function renderPhotoToContext(
   ctx: CanvasRenderingContext2D,
   userPhoto: HTMLImageElement | null,
-  width: number,
-  height: number,
+  canvasWidth: number,
+  canvasHeight: number,
+  nativeWidth: number,
+  nativeHeight: number,
   transform: TwibbonTransform
 ) {
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = "high";
 
   if (userPhoto && userPhoto.naturalWidth > 0 && userPhoto.naturalHeight > 0) {
-    const baseScale = Math.max(width / userPhoto.naturalWidth, height / userPhoto.naturalHeight);
+    const baseScale = Math.max(
+      canvasWidth / userPhoto.naturalWidth,
+      canvasHeight / userPhoto.naturalHeight
+    );
     const effectiveScale = baseScale * (transform.scale / 100);
+    const offsetScaleX = canvasWidth / (nativeWidth || canvasWidth);
+    const offsetScaleY = canvasHeight / (nativeHeight || canvasHeight);
 
     ctx.save();
-    ctx.translate(width / 2 + transform.x, height / 2 + transform.y);
+    ctx.translate(
+      canvasWidth / 2 + transform.x * offsetScaleX,
+      canvasHeight / 2 + transform.y * offsetScaleY
+    );
     ctx.rotate((transform.rotate * Math.PI) / 180);
     ctx.scale(effectiveScale, effectiveScale);
     ctx.drawImage(
@@ -73,15 +139,25 @@ export default function TwibbonCanvas({
   exportPngRef,
 }: TwibbonCanvasProps) {
   const frameImgRef = useRef<HTMLImageElement | null>(null);
-  const [blobOverlay, setBlobOverlay] = useState<{ src: string; blobUrl: string } | null>(null);
+  const [previewOverlay, setPreviewOverlay] = useState<{
+    src: string;
+    blobUrl: string;
+  } | null>(null);
   const resolvedFrameSrc = frameSrc.trim();
   const overlaySrc =
-    blobOverlay && blobOverlay.src === resolvedFrameSrc ? blobOverlay.blobUrl : resolvedFrameSrc;
+    previewOverlay && previewOverlay.src === resolvedFrameSrc
+      ? previewOverlay.blobUrl
+      : resolvedFrameSrc;
   const isDraggingRef = useRef(false);
   const lastPosRef = useRef({ x: 0, y: 0 });
   const activePointerIdRef = useRef<number | null>(null);
   const onFrameStatusChangeRef = useRef(onFrameStatusChange);
   const onFrameDimensionsDetectedRef = useRef(onFrameDimensionsDetected);
+
+  // Keep live interactive canvas near Retina display resolution (<= 900px wide)
+  // for crisp downsampling & smooth 60fps dragging, while export renders at full native 2160x2880.
+  const previewWidth = Math.min(width, PREVIEW_MAX_WIDTH);
+  const previewHeight = Math.max(1, Math.round((height * previewWidth) / (width || 1)));
 
   useEffect(() => {
     onFrameStatusChangeRef.current = onFrameStatusChange;
@@ -101,18 +177,26 @@ export default function TwibbonCanvas({
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    ctx.clearRect(0, 0, width, height);
-    renderPhotoToContext(ctx, userPhoto, width, height, transform);
-  }, [canvasRef, height, transform, userPhoto, width]);
+    ctx.clearRect(0, 0, previewWidth, previewHeight);
+    renderPhotoToContext(
+      ctx,
+      userPhoto,
+      previewWidth,
+      previewHeight,
+      width,
+      height,
+      transform
+    );
+  }, [canvasRef, height, previewHeight, previewWidth, transform, userPhoto, width]);
 
   useIsomorphicLayoutEffect(() => {
     drawPhoto();
   }, [drawPhoto]);
 
-  // Load CORS-safe frame image once per frameSrc and auto-detect native frame resolution
+  // Load native full-res frame image for 1:1 HD export + build crisp progressive preview overlay
   useEffect(() => {
     let cancelled = false;
-    let blobUrlToRevoke: string | null = null;
+    const blobUrlsToRevoke: string[] = [];
 
     frameImgRef.current = null;
 
@@ -135,18 +219,40 @@ export default function TwibbonCanvas({
         img.src = src;
       });
 
+    const finalizeLoadedFrame = async (img: HTMLImageElement) => {
+      if (cancelled) return;
+      frameImgRef.current = img;
+
+      if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+        onFrameDimensionsDetectedRef.current?.({
+          width: img.naturalWidth,
+          height: img.naturalHeight,
+        });
+      }
+
+      // Generate progressive anti-aliased preview overlay so 2160x2880 text/halftones stay sharp in ~400px UI
+      try {
+        const dpr = typeof window !== "undefined" ? Math.min(window.devicePixelRatio || 2, 2.5) : 2;
+        const targetPreviewW = Math.min(PREVIEW_MAX_WIDTH, Math.round(420 * dpr));
+        const previewBlob = await buildCrispPreviewBlob(img, targetPreviewW);
+        if (!cancelled && previewBlob) {
+          const previewUrl = URL.createObjectURL(previewBlob);
+          blobUrlsToRevoke.push(previewUrl);
+          setPreviewOverlay({ src: resolvedFrameSrc, blobUrl: previewUrl });
+        }
+      } catch {
+        // Gracefully keep direct frame URL if preview canvas fails
+      }
+
+      if (!cancelled) {
+        onFrameStatusChangeRef.current?.("ready");
+      }
+    };
+
     const loadFrame = async () => {
       try {
         const img = await loadImageElement(resolvedFrameSrc, true);
-        if (cancelled) return;
-        frameImgRef.current = img;
-        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-          onFrameDimensionsDetectedRef.current?.({
-            width: img.naturalWidth,
-            height: img.naturalHeight,
-          });
-        }
-        onFrameStatusChangeRef.current?.("ready");
+        await finalizeLoadedFrame(img);
         return;
       } catch {
         if (resolvedFrameSrc.startsWith("http://") || resolvedFrameSrc.startsWith("https://")) {
@@ -154,18 +260,13 @@ export default function TwibbonCanvas({
             const response = await fetch(resolvedFrameSrc, { mode: "cors" });
             if (!response.ok) throw new Error("Frame fetch failed");
             const blob = await response.blob();
-            blobUrlToRevoke = URL.createObjectURL(blob);
-            const img = await loadImageElement(blobUrlToRevoke, false);
-            if (cancelled) return;
-            frameImgRef.current = img;
-            setBlobOverlay({ src: resolvedFrameSrc, blobUrl: blobUrlToRevoke });
-            if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-              onFrameDimensionsDetectedRef.current?.({
-                width: img.naturalWidth,
-                height: img.naturalHeight,
-              });
+            const fetchedBlobUrl = URL.createObjectURL(blob);
+            blobUrlsToRevoke.push(fetchedBlobUrl);
+            const img = await loadImageElement(fetchedBlobUrl, false);
+            if (!cancelled) {
+              setPreviewOverlay({ src: resolvedFrameSrc, blobUrl: fetchedBlobUrl });
             }
-            onFrameStatusChangeRef.current?.("ready");
+            await finalizeLoadedFrame(img);
             return;
           } catch {
             // Fall through to error status
@@ -183,13 +284,13 @@ export default function TwibbonCanvas({
 
     return () => {
       cancelled = true;
-      if (blobUrlToRevoke) {
-        URL.revokeObjectURL(blobUrlToRevoke);
+      for (const url of blobUrlsToRevoke) {
+        URL.revokeObjectURL(url);
       }
     };
   }, [resolvedFrameSrc]);
 
-  // Expose full-resolution lossless PNG compositor (direct userPhoto + native frame overlay -> Blob)
+  // Expose full-resolution lossless PNG compositor (direct userPhoto + native 2160x2880 frame -> Blob)
   useEffect(() => {
     if (!exportPngRef) return;
     exportPngRef.current = async () => {
@@ -203,21 +304,22 @@ export default function TwibbonCanvas({
       const ctx = exportCanvas.getContext("2d", { alpha: true });
       if (!ctx) return null;
 
-      // Solid white backing prevents black/transparent gaps if the user shifts or shrinks their photo
+      // Solid white backing prevents dark/transparent gaps behind semi-transparent frame elements
       ctx.fillStyle = "#FFFFFF";
       ctx.fillRect(0, 0, exportWidth, exportHeight);
 
-      // Scale transform offset proportionally if export dimensions differ from live canvas dimensions
-      const scaledTransform: TwibbonTransform = {
-        ...transform,
-        x: transform.x * (exportWidth / (width || exportWidth)),
-        y: transform.y * (exportHeight / (height || exportHeight)),
-      };
-
       // Draw original full-res user photo directly (no double-resampling)
-      renderPhotoToContext(ctx, userPhoto, exportWidth, exportHeight, scaledTransform);
+      renderPhotoToContext(
+        ctx,
+        userPhoto,
+        exportWidth,
+        exportHeight,
+        width,
+        height,
+        transform
+      );
 
-      // Draw full-res frame PNG on top with high-quality smoothing
+      // Draw full-res 2160x2880 frame PNG 1:1 on top
       if (frameImg) {
         ctx.imageSmoothingEnabled = true;
         ctx.imageSmoothingQuality = "high";
@@ -231,7 +333,6 @@ export default function TwibbonCanvas({
               resolve(blob);
               return;
             }
-            // Fallback for older environments where toBlob returns null
             try {
               const dataUrl = exportCanvas.toDataURL("image/png");
               const byteString = atob(dataUrl.split(",")[1] || "");
@@ -275,8 +376,9 @@ export default function TwibbonCanvas({
     const dy = e.clientY - lastPosRef.current.y;
     lastPosRef.current = { x: e.clientX, y: e.clientY };
 
-    const ratioX = canvas.width / (canvas.clientWidth || canvas.width);
-    const ratioY = canvas.height / (canvas.clientHeight || canvas.height);
+    // Convert display pixels directly into native (2160x2880) transform space
+    const ratioX = width / (canvas.clientWidth || width);
+    const ratioY = height / (canvas.clientHeight || height);
 
     setTransform((prev) => ({
       ...prev,
@@ -300,20 +402,15 @@ export default function TwibbonCanvas({
 
   return (
     <div
-      className="relative w-full max-w-[400px] mx-auto rounded-[14px] overflow-hidden border border-[#E3E3E3] shadow-sm"
+      className="relative w-full max-w-[400px] mx-auto rounded-[14px] overflow-hidden border border-[#E3E3E3] shadow-sm bg-white"
       style={{
         aspectRatio: `${width} / ${height}`,
-        backgroundImage:
-          "linear-gradient(45deg, #f3f4f6 25%, transparent 25%), linear-gradient(-45deg, #f3f4f6 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #f3f4f6 75%), linear-gradient(-45deg, transparent 75%, #f3f4f6 75%)",
-        backgroundSize: "20px 20px",
-        backgroundPosition: "0 0, 0 10px, 10px -10px, -10px 0px",
-        backgroundColor: "#ffffff",
       }}
     >
       <canvas
         ref={canvasRef}
-        width={width}
-        height={height}
+        width={previewWidth}
+        height={previewHeight}
         aria-label="Pratinjau kanvas Twibbon"
         className={`w-full h-full block touch-none select-none ${
           isEditMode && userPhoto ? "cursor-grab active:cursor-grabbing" : "cursor-default"
@@ -330,7 +427,7 @@ export default function TwibbonCanvas({
           src={overlaySrc}
           alt=""
           aria-hidden="true"
-          className="pointer-events-none select-none absolute inset-0 w-full h-full object-fill"
+          className="pointer-events-none select-none absolute inset-0 w-full h-full object-contain"
         />
       )}
 
