@@ -14,6 +14,8 @@ export interface TwibbonTransform {
 
 export type FrameLoadStatus = "loading" | "ready" | "error";
 
+export type TwibbonExportFn = () => Promise<Blob | null>;
+
 interface TwibbonCanvasProps {
   userPhoto: HTMLImageElement | null;
   frameSrc: string;
@@ -25,7 +27,36 @@ interface TwibbonCanvasProps {
   canvasRef: React.RefObject<HTMLCanvasElement | null>;
   onFrameStatusChange?: (status: FrameLoadStatus) => void;
   onFrameDimensionsDetected?: (dims: { width: number; height: number }) => void;
-  exportPngRef?: React.MutableRefObject<(() => string | null) | null>;
+  exportPngRef?: React.MutableRefObject<TwibbonExportFn | null>;
+}
+
+function renderPhotoToContext(
+  ctx: CanvasRenderingContext2D,
+  userPhoto: HTMLImageElement | null,
+  width: number,
+  height: number,
+  transform: TwibbonTransform
+) {
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+
+  if (userPhoto && userPhoto.naturalWidth > 0 && userPhoto.naturalHeight > 0) {
+    const baseScale = Math.max(width / userPhoto.naturalWidth, height / userPhoto.naturalHeight);
+    const effectiveScale = baseScale * (transform.scale / 100);
+
+    ctx.save();
+    ctx.translate(width / 2 + transform.x, height / 2 + transform.y);
+    ctx.rotate((transform.rotate * Math.PI) / 180);
+    ctx.scale(effectiveScale, effectiveScale);
+    ctx.drawImage(
+      userPhoto,
+      -userPhoto.naturalWidth / 2,
+      -userPhoto.naturalHeight / 2,
+      userPhoto.naturalWidth,
+      userPhoto.naturalHeight
+    );
+    ctx.restore();
+  }
 }
 
 export default function TwibbonCanvas({
@@ -62,7 +93,7 @@ export default function TwibbonCanvas({
 
   // Draw only the user's photo on the live interactive canvas.
   // The Twibbon frame is rendered as a static DOM <img> overlay above it so it NEVER flickers
-  // even on high-resolution frames while dragging sliders.
+  // even on high-resolution 2160x2880 frames while dragging sliders.
   const drawPhoto = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -71,24 +102,7 @@ export default function TwibbonCanvas({
     if (!ctx) return;
 
     ctx.clearRect(0, 0, width, height);
-
-    if (userPhoto && userPhoto.naturalWidth > 0 && userPhoto.naturalHeight > 0) {
-      const baseScale = Math.max(width / userPhoto.naturalWidth, height / userPhoto.naturalHeight);
-      const effectiveScale = baseScale * (transform.scale / 100);
-
-      ctx.save();
-      ctx.translate(width / 2 + transform.x, height / 2 + transform.y);
-      ctx.rotate((transform.rotate * Math.PI) / 180);
-      ctx.scale(effectiveScale, effectiveScale);
-      ctx.drawImage(
-        userPhoto,
-        -userPhoto.naturalWidth / 2,
-        -userPhoto.naturalHeight / 2,
-        userPhoto.naturalWidth,
-        userPhoto.naturalHeight
-      );
-      ctx.restore();
-    }
+    renderPhotoToContext(ctx, userPhoto, width, height, transform);
   }, [canvasRef, height, transform, userPhoto, width]);
 
   useIsomorphicLayoutEffect(() => {
@@ -115,6 +129,7 @@ export default function TwibbonCanvas({
         if (useAnonymousCors && !src.startsWith("data:") && !src.startsWith("blob:")) {
           img.crossOrigin = "anonymous";
         }
+        img.decoding = "async";
         img.onload = () => resolve(img);
         img.onerror = () => reject(new Error("Failed to load frame image"));
         img.src = src;
@@ -174,31 +189,70 @@ export default function TwibbonCanvas({
     };
   }, [resolvedFrameSrc]);
 
-  // Expose offscreen compositor for final PNG export (photo canvas + frame overlay)
+  // Expose full-resolution lossless PNG compositor (direct userPhoto + native frame overlay -> Blob)
   useEffect(() => {
     if (!exportPngRef) return;
-    exportPngRef.current = () => {
-      const photoCanvas = canvasRef.current;
-      if (!photoCanvas) return null;
+    exportPngRef.current = async () => {
+      const frameImg = frameImgRef.current;
+      const exportWidth = frameImg?.naturalWidth || width;
+      const exportHeight = frameImg?.naturalHeight || height;
 
       const exportCanvas = document.createElement("canvas");
-      exportCanvas.width = width;
-      exportCanvas.height = height;
-      const ctx = exportCanvas.getContext("2d");
+      exportCanvas.width = exportWidth;
+      exportCanvas.height = exportHeight;
+      const ctx = exportCanvas.getContext("2d", { alpha: true });
       if (!ctx) return null;
 
-      ctx.drawImage(photoCanvas, 0, 0, width, height);
-      if (frameImgRef.current) {
-        ctx.drawImage(frameImgRef.current, 0, 0, width, height);
+      // Solid white backing prevents black/transparent gaps if the user shifts or shrinks their photo
+      ctx.fillStyle = "#FFFFFF";
+      ctx.fillRect(0, 0, exportWidth, exportHeight);
+
+      // Scale transform offset proportionally if export dimensions differ from live canvas dimensions
+      const scaledTransform: TwibbonTransform = {
+        ...transform,
+        x: transform.x * (exportWidth / (width || exportWidth)),
+        y: transform.y * (exportHeight / (height || exportHeight)),
+      };
+
+      // Draw original full-res user photo directly (no double-resampling)
+      renderPhotoToContext(ctx, userPhoto, exportWidth, exportHeight, scaledTransform);
+
+      // Draw full-res frame PNG on top with high-quality smoothing
+      if (frameImg) {
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = "high";
+        ctx.drawImage(frameImg, 0, 0, exportWidth, exportHeight);
       }
 
-      return exportCanvas.toDataURL("image/png");
+      return new Promise<Blob | null>((resolve) => {
+        exportCanvas.toBlob(
+          (blob) => {
+            if (blob) {
+              resolve(blob);
+              return;
+            }
+            // Fallback for older environments where toBlob returns null
+            try {
+              const dataUrl = exportCanvas.toDataURL("image/png");
+              const byteString = atob(dataUrl.split(",")[1] || "");
+              const bytes = new Uint8Array(byteString.length);
+              for (let i = 0; i < byteString.length; i += 1) {
+                bytes[i] = byteString.charCodeAt(i);
+              }
+              resolve(new Blob([bytes], { type: "image/png" }));
+            } catch {
+              resolve(null);
+            }
+          },
+          "image/png"
+        );
+      });
     };
 
     return () => {
       exportPngRef.current = null;
     };
-  }, [canvasRef, exportPngRef, height, width]);
+  }, [exportPngRef, height, transform, userPhoto, width]);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!isEditMode || !userPhoto) return;
@@ -246,7 +300,7 @@ export default function TwibbonCanvas({
 
   return (
     <div
-      className="relative w-full max-w-[420px] mx-auto rounded-[14px] overflow-hidden border border-[#E3E3E3] shadow-sm"
+      className="relative w-full max-w-[400px] mx-auto rounded-[14px] overflow-hidden border border-[#E3E3E3] shadow-sm"
       style={{
         aspectRatio: `${width} / ${height}`,
         backgroundImage:

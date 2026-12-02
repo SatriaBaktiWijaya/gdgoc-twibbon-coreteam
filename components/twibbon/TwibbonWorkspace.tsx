@@ -3,6 +3,7 @@
 import { useState, useRef, useEffect, useCallback, useMemo } from "react";
 import TwibbonCanvas, {
   type FrameLoadStatus,
+  type TwibbonExportFn,
   type TwibbonTransform,
 } from "@/components/twibbon/TwibbonCanvas";
 import {
@@ -47,10 +48,11 @@ export default function TwibbonWorkspace({
   } | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [isExporting, setIsExporting] = useState(false);
   const [copied, setCopied] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const exportPngRef = useRef<(() => string | null) | null>(null);
+  const exportPngRef = useRef<TwibbonExportFn | null>(null);
   const photoObjectUrlRef = useRef<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -172,27 +174,36 @@ export default function TwibbonWorkspace({
     }
   };
 
-  const handleDownloadPng = () => {
+  const handleDownloadPng = async () => {
+    if (isExporting || frameStatus !== "ready") return;
     setDownloadError(null);
+    setIsExporting(true);
 
     try {
-      const dataUrl = exportPngRef.current?.() ?? canvasRef.current?.toDataURL("image/png");
-      if (!dataUrl) return;
+      const blob = await exportPngRef.current?.();
+      if (!blob) {
+        throw new Error("Export canvas returned empty blob");
+      }
+
+      const objectUrl = URL.createObjectURL(blob);
       const link = document.createElement("a");
       const nameSlug = member.name
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, "-")
         .replace(/(^-|-$)/g, "");
-      link.href = dataUrl;
+      link.href = objectUrl;
       link.download = `twibbon-${template.key}-${nameSlug || "coreteam"}-${dimensions.width}x${dimensions.height}.png`;
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
     } catch (err) {
       console.error("Failed to export Twibbon canvas:", err);
       setDownloadError(
-        "Gagal mengunduh gambar PNG. Pastikan aset frame Twibbon tersedia di folder public/frames/."
+        "Gagal mengunduh gambar PNG resolusi penuh. Pastikan frame Twibbon sudah termuat lalu coba lagi."
       );
+    } finally {
+      setIsExporting(false);
     }
   };
 
@@ -627,8 +638,8 @@ export default function TwibbonWorkspace({
 
                   <button
                     type="button"
-                    onClick={handleDownloadPng}
-                    disabled={frameStatus === "error"}
+                    onClick={() => void handleDownloadPng()}
+                    disabled={frameStatus !== "ready" || isExporting}
                     className="flex-1 h-[44px] px-5 bg-[#4383F3] hover:bg-[#3876e0] active:scale-[0.99] disabled:opacity-50 text-white font-semibold text-[13.5px] rounded-[10px] inline-flex items-center justify-center gap-2 shadow-xs transition-all cursor-pointer"
                   >
                     <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -639,7 +650,7 @@ export default function TwibbonWorkspace({
                         d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"
                       />
                     </svg>
-                    <span>Unduh Twibbon (.PNG)</span>
+                    <span>{isExporting ? "Menyiapkan PNG HD..." : "Unduh Twibbon (.PNG)"}</span>
                   </button>
                 </div>
               </div>
