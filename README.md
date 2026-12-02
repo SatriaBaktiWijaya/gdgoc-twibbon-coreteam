@@ -19,7 +19,7 @@ Website pembuat Twibbon resmi khusus **Core Team Google Developer Groups On Camp
   ```text
   Hi, my name is @nama, as @role from Division @divisi! I'm excited and ready to connect, learn, and grow together with GDGoC Telkom University Purwokerto. Let's create, collaborate, and make an impact together! 🚀
 
-  @gdgoctuptelkomunivpwt
+  @gdgoctelkomunivpwt
   #GDGoCTUP #GoogleDeveloperGroups #BuildWithGDGoC
   ```
 

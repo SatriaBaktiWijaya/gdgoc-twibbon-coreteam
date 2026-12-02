@@ -329,7 +329,7 @@ export const CORE_TEAM_MEMBERS: CoreTeamMember[] = [
 ];
 
 export const DEFAULT_CORE_TEAM_CAPTION =
-  "Hi, my name is @nama, as @role from Division @divisi! I'm excited and ready to connect, learn, and grow together with GDGoC Telkom University Purwokerto. Let's create, collaborate, and make an impact together! 🚀\n\n@gdgoctuptelkomunivpwt\n#GDGoCTUP #GoogleDeveloperGroups #BuildWithGDGoC";
+  "Hi, my name is @nama, as @role from Division @divisi! I'm excited and ready to connect, learn, and grow together with GDGoC Telkom University Purwokerto. Let's create, collaborate, and make an impact together! 🚀\n\n@gdgoctelkomunivpwt\n#GDGoCTUP #GoogleDeveloperGroups #BuildWithGDGoC";
 
 export function getMemberTemplate(member: CoreTeamMember): TwibbonTemplateConfig {
   return TWIBBON_TEMPLATES[member.templateKey];
